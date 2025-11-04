@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="da">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Arctic – Ugeoversigt</title>
+  <style>
+    :root{
+      --bg:#0b0b10; --card:#13131a; --ink:#e8e8ee; --muted:#9aa0aa; --primary:#7119e1; --ok:#22c55e; --warn:#ef4444;
+    }
+    *{box-sizing:border-box}
+    body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto}
+    .wrap{max-width:1100px;margin:32px auto;padding:0 16px}
+    h1{font-size:28px;margin:0 0 16px}
+    .controls{display:flex;gap:12px;flex-wrap:wrap;margin:0 0 20px}
+    .controls .control{background:var(--card);padding:10px 12px;border-radius:12px;border:1px solid #242434}
+    label{font-size:12px;color:var(--muted);display:block;margin-bottom:6px}
+    select,input{background:#0f0f16;color:var(--ink);border:1px solid #2a2a3a;border-radius:10px;padding:8px 10px;min-width:180px}
+    .grid{display:grid;grid-template-columns:repeat(1,minmax(0,1fr));gap:12px}
+    @media(min-width:700px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+    @media(min-width:980px){.grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+    .card{background:var(--card);border:1px solid #232336;border-radius:16px;padding:14px;display:flex;flex-direction:column;gap:8px}
+    .name{font-weight:700;font-size:16px}
+    .line{display:flex;justify-content:space-between;gap:8px;color:var(--muted)}
+    .pill{display:inline-flex;align-items:center;gap:8px;padding:6px 10px;border-radius:999px;border:1px solid #2a2a3a;background:#0f0f16;color:var(--muted);font-size:12px}
+    .pill.ok{color:#d1fae5;border-color:#14532d;background:#052e17}
+    .pill.bad{color:#fee2e2;border-color:#7f1d1d;background:#2f0b0b}
+    .bar{height:8px;border-radius:999px;background:#1b1b27;overflow:hidden}
+    .bar>div{height:100%;background:linear-gradient(90deg,var(--primary),#9b59ff)}
+    .muted{color:var(--muted)}
+    .footer{margin-top:18px;font-size:12px;color:var(--muted)}
+    .legend{display:flex;gap:8px;flex-wrap:wrap}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Arctic – Ugeoversigt (manuelt log) </h1>
+
+    <div class="controls">
+      <div class="control">
+        <label>Uge</label>
+        <input id="weekInput" type="week" />
+      </div>
+      <div class="control">
+        <label>Tier</label>
+        <select id="tierSelect">
+          <option value="academy">Academy</option>
+          <option value="pro">Pro</option>
+          <option value="all">Alle</option>
+        </select>
+      </div>
+      <div class="control">
+        <label>Visning</label>
+        <select id="sortSelect">
+          <option value="hours_desc">Flest timer først</option>
+          <option value="name_asc">Navn A–Å</option>
+          <option value="under8_first">Under 8 timer først</option>
+        </select>
+      </div>
+      <div class="control">
+        <label>Indtast kørsel</label>
+        <a id="formLink" class="pill" href="#" target="_blank">Åbn formular</a>
+      </div>
+    </div>
+
+    <div class="legend">
+      <span class="pill">Tirsdag tæller ×2</span>
+      <span class="pill ok">≥ 8 timer (OK)</span>
+      <span class="pill bad">&lt; 8 timer</span>
+    </div>
+
+    <div id="grid" class="grid" style="margin-top:12px"></div>
+
+    <div class="footer">
+      Datakilde: Google Sheets (Drivers + Sessions). Opdater siden efter nye indtastninger.
+    </div>
+  </div>
+
+<script>
+/** === Konfiguration ===
+ * 1) Sæt disse to CSV-URLs til public "Publish to web" links fra Google Sheets (en pr. fane).
+ *    File → Share → Publish to web → Select sheet → CSV → Kopiér linket.
+ * 2) Sæt formLink til jeres Google Form / Tally form URL.
+ */
+const DRIVERS_CSV_URL  = "PUT_YOUR_DRIVERS_CSV_URL_HERE";
+const SESSIONS_CSV_URL = "PUT_YOUR_SESSIONS_CSV_URL_HERE";
+const FORM_URL         = "https://forms.gle/PUT_YOUR_FORM_ID"; // eller Tally-link
+
+// Minimum timer for academy:
+const ACADEMY_MIN_HOURS = 8;
+
+// Hjælpere
+const toIsoWeek = (d) => {
+  const date = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+  // Torsdag-tricket for ISO-week:
+  const dayNum = date.getUTCDay() || 7;
+  date.setUTCDate(date.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(date.getUTCFullYear(),0,1));
+  const weekNo = Math.ceil((((date - yearStart) / 86400000) + 1)/7);
+  return { year: date.getUTCFullYear(), week: weekNo };
+};
+const parseCSV = async (url) => {
+  const res = await fetch(url, { cache: "no-store" });
+  const text = await res.text();
+  const [headerLine, ...lines] = text.trim().split(/\r?\n/);
+  const headers = headerLine.split(",").map(h=>h.trim());
+  return lines.map(line=>{
+    // simpelt CSV split (kræver ingen kommaer i tekstfelter)
+    const cells = line.split(",").map(c=>c.trim());
+    const obj = {};
+    headers.forEach((h,i)=>obj[h]=cells[i] ?? "");
+    return obj;
+  });
+};
+const isTuesday = (dateStr) => {
+  const d = new Date(dateStr);
+  // Uge starter mandag→2 = tirsdag i CET/UTC? Vi kører UTC for stabilitet:
+  return d.getUTCDay() === 2;
+};
+const secondsToHours = (s) => Math.round((s/3600)*100)/100;
+const clamp = (v,min,max)=>Math.max(min,Math.min(max,v));
+
+async function main(){
+  // UI links
+  document.getElementById("formLink").href = FORM_URL;
+
+  // Uge input default = denne uge
+  const now = new Date();
+  const {year, week} = toIsoWeek(now);
+  const weekInput = document.getElementById("weekInput");
+  weekInput.value = `${year}-W${String(week).padStart(2,"0")}`;
+
+  const tierSelect = document.getElementById("tierSelect");
+  const sortSelect = document.getElementById("sortSelect");
+
+  // Hent data
+  const drivers = await parseCSV(DRIVERS_CSV_URL);
+  const sessions = await parseCSV(SESSIONS_CSV_URL);
+
+  const render = () => {
+    const value = weekInput.value; // fx "2025-W45"
+    const [yPart, wPart] = value.split("-W");
+    const selYear = Number(yPart);
+    const selWeek = Number(wPart);
+
+    // lav hurtig opslagsmap for drivers
+    // forventede headers i Drivers: Name, iRacingID, Tier, Active
+    const byName = new Map();
+    drivers.forEach(d=>{
+      const name = (d["Name"]||"").trim();
+      if(!name) return;
+      byName.set(name.toLowerCase(), {
+        name,
+        iracing: d["iRacingID"]||"",
+        tier: (d["Tier"]||"").toLowerCase() || "academy",
+        active: String(d["Active"]||"TRUE").toUpperCase() !== "FALSE"
+      });
+    });
+
+    // akkumuler pr. driver for valgt uge
+    const totals = new Map();
+    sessions.forEach(s=>{
+      // forventede headers i Sessions: Date, Driver, Seconds, Activity, Notes
+      const drvName = (s["Driver"]||"").trim();
+      const drv = byName.get(drvName.toLowerCase());
+      if(!drv || !drv.active) return;
+
+      const date = new Date(s["Date"]);
+      const {year: sy, week: sw} = toIsoWeek(date);
+      if (sy !== selYear || sw !== selWeek) return;
+
+      let sec = Number(s["Seconds"]||0);
+      // tirsdag tæller dobbelt (hvis man har kørt tirsdag)
+      if (isTuesday(s["Date"])) sec = sec * 2;
+
+      const key = drv.name;
+      if(!totals.has(key)){
+        totals.set(key, { driver: drv, seconds: 0, rawSeconds: 0, entries: 0 });
+      }
+      const row = totals.get(key);
+      row.seconds += sec;
+      row.rawSeconds += Number(s["Seconds"]||0);
+      row.entries += 1;
+    });
+
+    // filtrér på tier
+    const tier = tierSelect.value; // academy/pro/all
+    let items = [...totals.values()].filter(x=> tier==="all" ? true : x.driver.tier===tier);
+
+    // sortering
+    const sort = sortSelect.value;
+    if (sort==="hours_desc"){
+      items.sort((a,b)=> (b.seconds - a.seconds));
+    } else if (sort==="name_asc"){
+      items.sort((a,b)=> a.driver.name.localeCompare(b.driver.name));
+    } else if (sort==="under8_first"){
+      const ah = a=>a.seconds < (ACADEMY_MIN_HOURS*3600) ? 0 : 1;
+      items.sort((a,b)=> ah(a) - ah(b) || b.seconds - a.seconds );
+    }
+
+    // render kort
+    const grid = document.getElementById("grid");
+    grid.innerHTML = "";
+    items.forEach(item=>{
+      const hrs = secondsToHours(item.seconds);
+      const pct = clamp((hrs/ACADEMY_MIN_HOURS)*100,0,100);
+
+      const ok = item.driver.tier==="academy" ? (hrs>=ACADEMY_MIN_HOURS) : true;
+      const pillClass = ok ? "pill ok" : "pill bad";
+      const pillText = item.driver.tier==="academy"
+        ? (ok ? "≥ 8 timer (OK)" : "< 8 timer")
+        : "Info";
+
+      const card = document.createElement("div");
+      card.className = "card";
+      card.innerHTML = `
+        <div class="name">${item.driver.name}</div>
+        <div class="line"><span class="muted">Tier</span><span>${item.driver.tier || "-"}</span></div>
+        <div class="line"><span class="muted">Timer (eff.)</span><span>${hrs.toFixed(2)}</span></div>
+        <div class="bar"><div style="width:${pct}%;"></div></div>
+        <div class="${pillClass}">${pillText}</div>
+        <div class="line"><span class="muted">Sessions</span><span>${item.entries}</span></div>
+      `;
+      grid.appendChild(card);
+    });
+
+    // tom state
+    if(items.length===0){
+      grid.innerHTML = `<div class="card"><div>Ingen registreringer i uge ${selWeek} – endnu 🙂</div></div>`;
+    }
+  };
+
+  weekInput.addEventListener("change", render);
+  tierSelect.addEventListener("change", render);
+  sortSelect.addEventListener("change", render);
+  render();
+}
+
+main().catch(err=>{
+  console.error(err);
+  document.getElementById("grid").innerHTML = `<div class="card"><div>Fejl ved indlæsning af data. Tjek CSV-links i koden.</div></div>`;
+});
+</script>
+</body>
+</html>
